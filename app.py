@@ -1,11 +1,11 @@
 # streamlit_dashboard_app.py
-# Streamlit survey dashboard for 2-row header CSVs (row0=category, row1=question)
-# - No "Misc" fallback
+# Complete Streamlit dashboard (two-row header CSV: category row, question row)
+# - No distribution view
+# - Robust MultiIndex handling
 # - Overall computed from base filters (region-agnostic)
-# - Single Region filter controls comparisons
-# - Function/Level/Tenure are filters only
-# - Two open-text feedback columns displayed in scrollable boxes (excluded from numeric aggregation)
-# - Distribution/histogram view removed per request
+# - Single Region filter controls comparisons; Function/Level/Tenure are filters only
+# - Open-text columns shown in scrollable boxes (excluded from numeric aggregation)
+# - Fixed drilldown grouping for MultiIndex columns (uses DataFrame selection [[q_col]])
 #
 # Run:
 #   pip install streamlit pandas numpy plotly
@@ -39,12 +39,6 @@ def normalize_text(s: str) -> str:
     s = re.sub(r'\s+', ' ', s)
     return s
 
-def display_label_from_second(col_tuple):
-    second = normalize_text(col_tuple[1])
-    if ':' in second:
-        return second.split(':', 1)[1].strip()
-    return second
-
 def section_name_from_tuple(norm_tuple):
     top = normalize_text(norm_tuple[0])
     second = normalize_text(norm_tuple[1])
@@ -53,6 +47,12 @@ def section_name_from_tuple(norm_tuple):
     if ':' in second:
         return second.split(':', 1)[0].strip()
     return second or 'Unknown'
+
+def display_label_from_second(col_tuple):
+    second = normalize_text(col_tuple[1])
+    if ':' in second:
+        return second.split(':', 1)[1].strip()
+    return second
 
 def render_scrollable_text_list(responses, height_px=300):
     safe_items = [escape(str(x)) for x in responses if pd.notna(x) and str(x).strip() != '']
@@ -70,7 +70,6 @@ def compute_section_means_df(df_local: pd.DataFrame, sec_map: dict) -> pd.DataFr
         if not cols:
             rows.append(pd.Series([np.nan]*len(df_local), index=df_local.index, name=sec))
         else:
-            # convert to numeric (columns are tuples) and take row-wise mean
             sect = df_local[cols].astype(float).mean(axis=1)
             rows.append(sect.rename(sec))
     if not rows:
@@ -90,28 +89,22 @@ if df is None or df.shape[0] == 0:
     st.error('Failed to load CSV or file is empty.')
     st.stop()
 
-# capture original MultiIndex columns (tuples)
 cols = list(df.columns)
 normalized_cols = [(normalize_text(a), normalize_text(b)) for (a,b) in cols]
 
 # ---------- identify metadata columns ----------
 metadata_names = ['Region', 'Function', 'Level', 'Tenure', 'Tenure in redBus']
-metadata_cols = {}  # mapping normalized name -> original col tuple
-
-# prefer second-level match (subcategory row)
+metadata_cols = {}
 for orig, norm in zip(cols, normalized_cols):
     lvl0, lvl1 = norm
     if lvl1 in metadata_names:
         metadata_cols[lvl1] = orig
-
-# fallback top-level match
 for orig, norm in zip(cols, normalized_cols):
     lvl0, lvl1 = norm
     if lvl0 in metadata_names and lvl0 not in metadata_cols:
         metadata_cols[lvl0] = orig
 
-# ---------- detect open-text feedback columns (exclude from numeric calculations) ----------
-# known open-text labels (normalized second-level)
+# ---------- detect open-text feedback columns ----------
 open_text_labels = {
     normalize_text('What do you like about working with redBus?'),
     normalize_text('What can redBus do to make this a better place to work?')
@@ -123,19 +116,16 @@ for orig, norm in zip(cols, normalized_cols):
         open_text_cols.append(orig)
 
 # ---------- identify numeric survey columns ----------
-# include columns where normalized second-level contains a colon (these are the question columns)
 possible_numeric_cols = []
 for orig, norm in zip(cols, normalized_cols):
     lvl0, lvl1 = norm
     if ':' in lvl1 and orig not in open_text_cols and orig not in metadata_cols.values():
         possible_numeric_cols.append(orig)
 
-# Also allow other columns that look numeric (e.g., Overall Engagement Score) — include only if majority are numeric
 extra_numeric = []
 for orig, norm in zip(cols, normalized_cols):
     if orig in possible_numeric_cols or orig in open_text_cols or orig in metadata_cols.values():
         continue
-    # sample and test numeric parseability
     sample = df[orig].dropna().astype(str).head(200).tolist()
     if not sample:
         continue
@@ -144,13 +134,13 @@ for orig, norm in zip(cols, normalized_cols):
         extra_numeric.append(orig)
 possible_numeric_cols += extra_numeric
 
-# ---------- coerce numeric values (strip % and coerce) ----------
+# ---------- coerce numeric values ----------
 clean = df.copy()
 for col in possible_numeric_cols:
     clean[col] = clean[col].astype(str).str.strip().str.rstrip('%').replace({'nan':'', 'None':''})
     clean[col] = pd.to_numeric(clean[col], errors='coerce')
 
-# ---------- build section_map: section -> list of column tuples ----------
+# ---------- build section_map ----------
 section_map = {}
 for orig, norm in zip(cols, normalized_cols):
     if orig not in possible_numeric_cols:
@@ -158,13 +148,8 @@ for orig, norm in zip(cols, normalized_cols):
     sec = section_name_from_tuple(norm)
     section_map.setdefault(sec, []).append(orig)
 
-# friendly display name map (question readable labels)
-display_map = {}
-for col in possible_numeric_cols:
-    disp = normalize_text(col[1])
-    if ':' in disp:
-        disp = disp.split(':',1)[1].strip()
-    display_map[col] = disp
+# friendly display maps
+display_map = {col: display_label_from_second(col) for col in possible_numeric_cols}
 reverse_map = {}
 for orig, disp in display_map.items():
     reverse_map.setdefault(disp, []).append(orig)
@@ -172,10 +157,9 @@ for orig, disp in display_map.items():
 # ---------- Sidebar: Filters ----------
 st.sidebar.header('Filters')
 
-# Region filter
 region_col = metadata_cols.get('Region', None)
 if region_col is None:
-    region_col = next((c for c, n in zip(cols, normalized_cols) if n[0] == 'Region'), None)
+    region_col = next((c for c, n in zip(cols, normalized_cols) if n[0] == 'Region' or n[1] == 'Region'), None)
 
 if region_col:
     region_vals = sorted(clean[region_col].dropna().astype(str).unique().tolist())
@@ -185,7 +169,6 @@ else:
     selected_region = None
     st.sidebar.warning('Region column not found — region comparison unavailable')
 
-# Other filters: Function/Level/Tenure (filters only)
 other_filters = {}
 with st.sidebar.expander('Other filters (Function / Level / Tenure)', expanded=False):
     for m in ['Function', 'Level', 'Tenure', 'Tenure in redBus']:
@@ -206,10 +189,8 @@ base_filtered = clean.copy()
 for k, v in other_filters.items():
     base_filtered = base_filtered[base_filtered[k].astype(str).isin(v)]
 
-# overall averages computed from base_filtered using exactly possible_numeric_cols
 overall_avg = base_filtered[possible_numeric_cols].mean().round(2) if possible_numeric_cols else pd.Series(dtype=float)
 
-# apply region selection to create filtered dataset used for visual comparison
 filtered = base_filtered.copy()
 if region_col and selected_region:
     filtered = filtered[filtered[region_col].astype(str).isin(selected_region)]
@@ -262,7 +243,6 @@ col_kpis.write('Respondents (after filters): ' + str(filtered.shape[0]))
 
 st.subheader('Region comparison')
 
-# prepare viz_df limited to comp_regions
 viz_df = filtered.copy()
 if region_col and comp_regions:
     viz_df = viz_df[viz_df[region_col].astype(str).isin(comp_regions)]
@@ -309,7 +289,6 @@ if granularity == 'Section':
         st.write('Table: average score per section per region (Overall row appended)')
         st.dataframe(readable)
 
-        # plotting
         melt = display_with_overall.melt(id_vars=['Region'], value_vars=top_sections, var_name='Section', value_name='Score')
         groups_present = [g for g in selected_groups_order if g != 'Overall']
         groups_order = groups_present + ['Overall'] if 'Overall' in display_with_overall['Region'].astype(str).unique().tolist() else groups_present
@@ -350,7 +329,6 @@ else:
     if not metrics_to_plot:
         st.write('No numeric metrics available to plot.')
     else:
-        # compute region means for selected metrics
         try:
             grp = viz_df.groupby(viz_df[region_col].astype(str))[metrics_to_plot].mean().round(2).reset_index()
         except Exception:
@@ -376,7 +354,6 @@ else:
         st.write('Region averages across selected questions (Overall row appended):')
         st.dataframe(display_table)
 
-        # plotting
         melt = grp_with_overall.melt(id_vars=[region_col], value_vars=metrics_to_plot, var_name='Question', value_name='Score')
         melt['Question'] = melt['Question'].map(lambda x: display_map.get(x, normalize_text(x[1]) if isinstance(x, tuple) else str(x)))
 
@@ -406,7 +383,7 @@ else:
 
         st.plotly_chart(fig, use_container_width=True)
 
-# ---------- Drilldown & metadata breakouts (distribution removed) ----------
+# ---------- Drilldown (no histogram) ----------
 st.markdown('---')
 st.subheader('Question drilldown (metadata breakouts)')
 
@@ -419,13 +396,32 @@ if q_for_drill_display and q_for_drill_display != '(none)':
     else:
         q_col = originals[0]
         st.write('Question: ' + display_map[q_col])
-        # show averages by metadata columns (no histogram)
+
         for mname, col in metadata_cols.items():
             if col in filtered.columns:
                 st.write(f'Average {display_map[q_col]} by {mname}')
-                st.dataframe(filtered.groupby(filtered[col].astype(str))[q_col].mean().round(2).reset_index().sort_values(q_col, ascending=False))
+                try:
+                    # safe grouping & selection for MultiIndex q_col
+                    grouped = (
+                        filtered
+                        .groupby(filtered[col].astype(str), dropna=False)[[q_col]]   # select as DataFrame
+                        .mean()
+                        .round(2)
+                        .reset_index()
+                    )
+                    # rename grouped index column to a friendly name
+                    grouped = grouped.rename(columns={col: mname})
+                    grouped_sorted = grouped.sort_values(by=[q_col], ascending=False)
+                    st.dataframe(grouped_sorted)
+                except Exception as e:
+                    st.error(f'Error computing drilldown aggregation for {mname}: {e}')
+                    try:
+                        st.write('Fallback sample:')
+                        st.dataframe(filtered[[col, q_col]].head(10))
+                    except Exception as e2:
+                        st.write('Could not show fallback sample (indexing issue):', e2)
 
-# ---------- Two text-columns: scrollable viewers (region-agnostic base_filtered) ----------
+# ---------- Two text-columns: scrollable viewers ----------
 st.markdown('---')
 st.subheader('Open-text feedback')
 
@@ -433,7 +429,6 @@ col1, col2 = st.columns(2)
 col1_name_norm = normalize_text('What do you like about working with redBus?')
 col2_name_norm = normalize_text('What can redBus do to make this a better place to work?')
 
-# find actual tuples corresponding to these labels
 col1_tuple = next((c for c, n in zip(cols, normalized_cols) if n[1] == col1_name_norm or n[0] == col1_name_norm), None)
 col2_tuple = next((c for c, n in zip(cols, normalized_cols) if n[1] == col2_name_norm or n[0] == col2_name_norm), None)
 
@@ -464,7 +459,7 @@ if st.sidebar.button('Download aggregated by region as CSV'):
     if granularity == 'Section':
         sec_df_all = compute_section_means_df(base_filtered, section_map)
         if region_col in base_filtered.columns:
-            sec_df_all = sec_df_all.assign(**{ 'Region': base_filtered[region_col].astype(str).values })
+            sec_df_all = sec_df_all.assign(**{'Region': base_filtered[region_col].astype(str).values})
             out = sec_df_all.groupby('Region').mean().round(2).reset_index()
         else:
             sec_df_all['Region'] = np.nan
